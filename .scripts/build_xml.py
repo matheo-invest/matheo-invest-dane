@@ -1,294 +1,156 @@
-from pathlib import Path
-from datetime import datetime
-from zoneinfo import ZoneInfo
+"""Publish daily price workbooks while retaining each archived resource."""
+
+from copy import deepcopy
+from datetime import date, datetime
 import hashlib
+from pathlib import Path
 import re
 import shutil
 import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
-
-# ---------------------------------------------------------
-# ŚCIEŻKI
-# ---------------------------------------------------------
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-
-XML_PATH = ROOT_DIR / "Matheo_Invest_dane.xml"
-MD5_PATH = ROOT_DIR / "Matheo_Invest_dane.md5"
-
 PAGES_BASE_URL = "https://matheo-invest.github.io/matheo-invest-dane"
-
-
-# ---------------------------------------------------------
-# DATA - CZAS POLSKI
-# ---------------------------------------------------------
-
-today = datetime.now(ZoneInfo("Europe/Warsaw")).date()
-
-date_str = today.strftime("%Y-%m-%d")
-date_compact = today.strftime("%Y%m%d")
-
-
-# ---------------------------------------------------------
-# KONFIGURACJA INWESTYCJI
-# ---------------------------------------------------------
-
 DATASETS = {
-    "MATHEO_INVEST_KLEBARK": {
-        "source": ROOT_DIR / "datasets" / "klebark" / "ceny.xlsx",
-        "archive_dir": ROOT_DIR / "datasets" / "klebark" / "archive",
-        "archive_url": f"{PAGES_BASE_URL}/datasets/klebark/archive",
-    },
-    "MATHEO_INVEST_SZTABOWA": {
-        "source": ROOT_DIR / "datasets" / "sztabowa" / "ceny.xlsx",
-        "archive_dir": ROOT_DIR / "datasets" / "sztabowa" / "archive",
-        "archive_url": f"{PAGES_BASE_URL}/datasets/sztabowa/archive",
-    },
+    "MATHEO_INVEST_KLEBARK": "klebark",
+    "MATHEO_INVEST_SZTABOWA": "sztabowa",
 }
+ARCHIVE_NAME = re.compile(r"ceny_(\d{4}-\d{2}-\d{2})\.xlsx")
 
-
-# ---------------------------------------------------------
-# FUNKCJE POMOCNICZE
-# ---------------------------------------------------------
 
 def local_name(tag):
-    """Zwraca nazwę elementu XML bez namespace."""
     return tag.split("}", 1)[-1]
 
 
-def find_child(parent, name):
-    """Znajduje bezpośrednie dziecko niezależnie od namespace."""
-    for child in parent:
-        if local_name(child.tag) == name:
-            return child
-    return None
-
-
-def replace_date(text):
-    """
-    Zamienia każdą datę YYYY-MM-DD w tekście
-    na dzisiejszą datę.
-    """
-    if not text:
-        return text
-
-    return re.sub(
-        r"\b\d{4}-\d{2}-\d{2}\b",
-        date_str,
-        text
-    )
-
-
-def update_dates_in_element(element):
-    """
-    Aktualizuje daty we wszystkich elementach potomnych,
-    np. <polish> i <english> wewnątrz <title>
-    oraz <description>.
-    """
-    if element is None:
-        return
-
-    for child in element.iter():
-        if child.text:
-            child.text = replace_date(child.text)
-
-
-# ---------------------------------------------------------
-# WCZYTANIE XML
-# ---------------------------------------------------------
-
-tree = ET.parse(XML_PATH)
-root = tree.getroot()
-
-processed_datasets = []
-
-
-# ---------------------------------------------------------
-# AKTUALIZACJA KAŻDEGO DATASETU
-# ---------------------------------------------------------
-
-for dataset in root:
-    if local_name(dataset.tag) != "dataset":
-        continue
-
-    dataset_ext_ident_element = find_child(dataset, "extIdent")
-
-    if dataset_ext_ident_element is None:
-        continue
-
-    dataset_ext_ident = (dataset_ext_ident_element.text or "").strip()
-
-    if dataset_ext_ident not in DATASETS:
-        continue
-
-    config = DATASETS[dataset_ext_ident]
-
-    source_file = config["source"]
-    archive_dir = config["archive_dir"]
-    archive_url = config["archive_url"]
-
-    # -----------------------------------------------------
-    # SPRAWDZENIE PLIKU ŹRÓDŁOWEGO
-    # -----------------------------------------------------
-
-    if not source_file.exists():
-        raise FileNotFoundError(
-            f"Nie znaleziono pliku źródłowego: {source_file}"
-        )
-
-    # -----------------------------------------------------
-    # UTWORZENIE DZIENNEGO SNAPSHOTA XLSX
-    # -----------------------------------------------------
-
-    archive_dir.mkdir(parents=True, exist_ok=True)
-
-    archive_filename = f"ceny_{date_str}.xlsx"
-    archive_file = archive_dir / archive_filename
-
-    # Ponowne uruchomienie tego samego dnia aktualizuje
-    # snapshot najnowszą wersją pliku ceny.xlsx.
-    shutil.copy2(source_file, archive_file)
-
-    # -----------------------------------------------------
-    # ZNALEZIENIE RESOURCE W XML
-    # -----------------------------------------------------
-
-    resources = find_child(dataset, "resources")
-
-    if resources is None:
-        raise RuntimeError(
-            f"Brak sekcji <resources> dla {dataset_ext_ident}"
-        )
-
-    resource = find_child(resources, "resource")
-
-    if resource is None:
-        raise RuntimeError(
-            f"Brak sekcji <resource> dla {dataset_ext_ident}"
-        )
-
-    # -----------------------------------------------------
-    # EXTIDENT Z DATĄ
-    # -----------------------------------------------------
-
-    resource_ext_ident = find_child(resource, "extIdent")
-
-    if resource_ext_ident is None:
-        raise RuntimeError(
-            f"Brak <extIdent> zasobu dla {dataset_ext_ident}"
-        )
-
-    resource_ext_ident.text = (
-        f"{dataset_ext_ident}_{date_compact}"
-    )
-
-    # -----------------------------------------------------
-    # URL DO DZIENNEGO SNAPSHOTA
-    # -----------------------------------------------------
-
-    url = find_child(resource, "url")
-
-    if url is None:
-        raise RuntimeError(
-            f"Brak <url> zasobu dla {dataset_ext_ident}"
-        )
-
-    url.text = f"{archive_url}/{archive_filename}"
-
-    # -----------------------------------------------------
-    # DATA ZASOBU
-    # -----------------------------------------------------
-
-    data_date = find_child(resource, "dataDate")
-
-    if data_date is None:
-        raise RuntimeError(
-            f"Brak <dataDate> dla {dataset_ext_ident}"
-        )
-
-    data_date.text = date_str
-
-    # -----------------------------------------------------
-    # TYTUŁ ZASOBU
-    # -----------------------------------------------------
-
-    title = find_child(resource, "title")
-    update_dates_in_element(title)
-
-    # -----------------------------------------------------
-    # OPIS ZASOBU
-    # -----------------------------------------------------
-
-    description = find_child(resource, "description")
-    update_dates_in_element(description)
-
-    # -----------------------------------------------------
-    # DOSTĘPNOŚĆ
-    # -----------------------------------------------------
-
-    availability = find_child(resource, "availability")
-
-    if availability is not None:
-        availability.text = "local"
-
-    # -----------------------------------------------------
-    # SPECIAL SIGN
-    # -----------------------------------------------------
-
-    special_signs = find_child(resource, "specialSigns")
-
-    if special_signs is not None:
-        special_sign = find_child(special_signs, "specialSign")
-
-        if special_sign is not None:
-            special_sign.text = "X"
-
-    processed_datasets.append(dataset_ext_ident)
-
-
-# ---------------------------------------------------------
-# KONTROLA
-# ---------------------------------------------------------
-
-if not processed_datasets:
-    raise RuntimeError(
-        "Nie znaleziono żadnego obsługiwanego datasetu w XML."
-    )
-
-
-# ---------------------------------------------------------
-# ZAPIS XML
-# ---------------------------------------------------------
-
-ET.indent(tree, space="  ")
-
-tree.write(
-    XML_PATH,
-    encoding="UTF-8",
-    xml_declaration=True
-)
-
-
-# ---------------------------------------------------------
-# MD5
-# ---------------------------------------------------------
-
-md5_hash = hashlib.md5(XML_PATH.read_bytes()).hexdigest().upper()
-
-MD5_PATH.write_text(
-    md5_hash + "\n",
-    encoding="UTF-8"
-)
-
-
-# ---------------------------------------------------------
-# LOG
-# ---------------------------------------------------------
-
-print(f"Data publikacji: {date_str}")
-
-for dataset_name in processed_datasets:
-    print(f"Zaktualizowano: {dataset_name}")
-
-print(f"MD5: {md5_hash}")
-print("XML, snapshoty XLSX i MD5 zostały przygotowane.")
+def child(parent, name):
+    for item in parent:
+        if local_name(item.tag) == name:
+            return item
+    raise ValueError(f"Missing XML element: {name}")
+
+
+def value(parent, name):
+    return (child(parent, name).text or "").strip()
+
+
+def resource_id(dataset_id, day):
+    return f"{dataset_id}_{day:%Y%m%d}"
+
+
+def resource_url(folder, day):
+    return f"{PAGES_BASE_URL}/datasets/{folder}/archive/ceny_{day:%Y-%m-%d}.xlsx"
+
+
+def build_resource(template, dataset_id, folder, day):
+    """Clone metadata, changing only fields specific to the snapshot date."""
+    res = deepcopy(template)
+    template_day = value(template, "dataDate")
+    new_day = day.isoformat()
+    child(res, "extIdent").text = resource_id(dataset_id, day)
+    child(res, "url").text = resource_url(folder, day)
+    child(res, "dataDate").text = new_day
+    for name in ("title", "description"):
+        for element in child(res, name).iter():
+            if element.text:
+                element.text = element.text.replace(template_day, new_day)
+    return res
+
+
+def build(root_dir, today):
+    xml_path = root_dir / "Matheo_Invest_dane.xml"
+    md5_path = root_dir / "Matheo_Invest_dane.md5"
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    plans = []
+    dataset_ids = set()
+    all_ids = set()
+
+    # Preflight both investments before writing any file.
+    for dataset in root:
+        if local_name(dataset.tag) != "dataset":
+            continue
+        dataset_id = value(dataset, "extIdent")
+        if dataset_id not in DATASETS or dataset_id in dataset_ids:
+            raise ValueError(f"Unexpected or duplicate dataset: {dataset_id}")
+        dataset_ids.add(dataset_id)
+        all_ids.add(dataset_id)
+        folder = DATASETS[dataset_id]
+        source = root_dir / "datasets" / folder / "ceny.xlsx"
+        archive = source.parent / "archive"
+
+        # Ensure the source is a readable Excel workbook.
+        with ZipFile(source) as workbook:
+            if "xl/workbook.xml" not in workbook.namelist() or workbook.testzip():
+                raise ValueError(f"Invalid XLSX: {source}")
+
+        dates = set()
+        for path in archive.glob("ceny_*.xlsx"):
+            match = ARCHIVE_NAME.fullmatch(path.name)
+            if not match or not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"Invalid archive file: {path}")
+            day = date.fromisoformat(match.group(1))
+            if day > today:
+                raise ValueError(f"Archive dated in the future: {path}")
+            dates.add(day)
+        dates.add(today)
+
+        resources = child(dataset, "resources")
+        existing = {}
+        for res in resources:
+            if local_name(res.tag) != "resource":
+                raise ValueError(f"Unexpected element in resources: {res.tag}")
+            day = date.fromisoformat(value(res, "dataDate"))
+            ident = value(res, "extIdent")
+            if (
+                day in existing
+                or ident in all_ids
+                or ident != resource_id(dataset_id, day)
+                or value(res, "url") != resource_url(folder, day)
+                or day not in dates
+            ):
+                raise ValueError(f"Inconsistent existing resource: {ident}")
+            existing[day] = res
+            all_ids.add(ident)
+
+        if not existing:
+            raise ValueError(f"No resource template for {dataset_id}")
+
+        template = existing[max(existing)]
+        for day in sorted(dates - existing.keys()):
+            res = build_resource(template, dataset_id, folder, day)
+            ident = value(res, "extIdent")
+            if ident in all_ids:
+                raise ValueError(f"Duplicate identifier: {ident}")
+            all_ids.add(ident)
+            existing[day] = res
+
+        # Preserve existing resources; order them by snapshot date.
+        resources[:] = [existing[day] for day in sorted(existing)]
+        plans.append((source, archive, dataset_id, len(existing)))
+
+    if dataset_ids != set(DATASETS):
+        raise ValueError(f"Missing configured dataset(s): {set(DATASETS) - dataset_ids}")
+
+    # Only today's snapshot may be updated by another run on the same day.
+    # Older archive files are never rewritten, deleted or backdated.
+    for source, archive, dataset_id, count in plans:
+        archive.mkdir(parents=True, exist_ok=True)
+        snapshot = archive / f"ceny_{today.isoformat()}.xlsx"
+        if not snapshot.exists() or snapshot.read_bytes() != source.read_bytes():
+            shutil.copy2(source, snapshot)
+        print(f"{dataset_id}: {count} resources")
+
+    ET.indent(tree, space="  ")
+    tree.write(xml_path, encoding="UTF-8", xml_declaration=True)
+    digest = hashlib.md5(xml_path.read_bytes()).hexdigest().upper()
+    md5_path.write_text(digest + "\n", encoding="UTF-8")
+    print(f"Publication date: {today.isoformat()}; MD5: {digest}")
+    total = sum(plan[3] for plan in plans)
+    if total >= 950:
+        print(f"::warning::XML contains {total} resources; plan a new source before 1000.")
+
+
+if __name__ == "__main__":
+    build(ROOT_DIR, datetime.now(ZoneInfo("Europe/Warsaw")).date())
